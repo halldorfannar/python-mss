@@ -33,7 +33,10 @@ image.pos     # Top-left origin of image.bounds (unchanged)
 image.size    # Width and height of the returned pixel buffer in physical pixels (unchanged)
 ```
 
-- On Windows and Linux, `image.bounds.width == image.size.width` and `image.bounds.height == image.size.height`.
+- This reflects each OS's native desktop coordinate space rather than an MSS convention: Windows (under Per-Monitor DPI
+  Aware V2) and Linux/X11 lay out the global desktop directly in physical pixels, whereas macOS CoreGraphics always
+  uses logical points for global desktop/window coordinates while backing buffers can be physical Retina pixels.
+- On Windows and Linux/X11, `image.bounds.width == image.size.width` and `image.bounds.height == image.size.height`.
 - On macOS, `image.bounds` preserves logical display points while `image.size` reports physical buffer pixels, giving
   callers the exact scale factor directly from the result:
 
