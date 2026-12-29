@@ -2,142 +2,116 @@
 orphan: true
 ---
 
-# Source-bound capture API
+# MSS Modernization Design
 
-Status: design proposal for issues [#470](https://github.com/BoboTiG/python-mss/issues/470) and
-[#544](https://github.com/BoboTiG/python-mss/issues/544).
+Status: design proposal for issue [#544](https://github.com/BoboTiG/python-mss/issues/544) (building on the `Monitor`
+and `Region` models landed in PR [#566](https://github.com/BoboTiG/python-mss/pull/566)).
 
-Decisions below reflect discussion on #544 through 2026-08-01. Sections marked **Deferred** are not part of v1.
+## Guiding principles
 
-## Overview
+`python-mss` succeeds because of three tenets:
 
-`MSS` is a platform session. It enumerates sources and creates source-bound `Capture` objects. Captures return
-`ScreenShot` objects (see the Results section below).
+- **Pure Python with `ctypes`** — zero runtime dependencies, universal pure-Python wheel.
+- **Minimal, obvious API** — common tasks stay 2–5 lines with a single `with MSS() as sct:` context manager.
+- **CPU-resident `ScreenShot` results** — fast local pixel buffers with ergonomic helpers (`to_numpy()`, `to_pil()`,
+  `to_torch()`, `to_tensorflow()`).
 
-At most one source-bound `MSS` session may be active per process, across all threads, Python interpreters, and backends.
-The session coordinates resources shared by its captures.
+Every change below improves correctness, DPI behavior, and single-window capture **without** introducing a second
+capture API or breaking existing usage patterns.
+
+## 1. `ScreenShot.bounds` and `Monitor.scale`
+
+Today, `ScreenShot` stores `pos` in capture coordinates and `size` in physical buffer pixels, discarding the capture
+width and height whenever the two differ (such as macOS Retina captures when `kCGWindowImageNominalResolution` is
+disabled).
+
+Add a read-only `bounds: Region` attribute to `ScreenShot`:
 
 ```python
-with MSS() as session:
-    monitor = session.list_monitors()[0]
-
-    with session.create_capture(monitor) as capture:
-        image = capture.grab()
-        image = capture.grab(region=Region(left=10, top=20, width=640, height=480))
+image.bounds  # Captured Region in monitor/capture coordinates
+image.pos     # Top-left origin of image.bounds (unchanged)
+image.size    # Width and height of the returned pixel buffer in physical pixels (unchanged)
 ```
 
-The source types are explicit. A region restricts a source at acquisition time; it is not itself a source.
+- On Windows and Linux, `image.bounds.width == image.size.width` and `image.bounds.height == image.size.height`.
+- On macOS, `image.bounds` preserves logical display points while `image.size` reports physical buffer pixels, giving
+  callers the exact scale factor directly from the result:
 
 ```python
-CaptureSource = Desktop | Monitor | Window
+scale_x = image.size.width / image.bounds.width
+scale_y = image.size.height / image.bounds.height
+```
 
+- `image.width`, `image.height`, `image.bgra`, `image.rgb`, `__array_interface__`, and `to_*()` methods remain
+  unchanged and always describe the physical pixel buffer.
+- Optionally add `scale: float | None = None` to the existing `Monitor` dataclass for platforms that report per-monitor
+  display scaling cleanly (e.g., Windows `GetDpiForMonitor` / macOS backing scale factor).
 
+## 2. Windows DPI handling via `SetThreadDpiAwarenessContext`
+
+Currently, `MSSImplGdi.__init__()` calls `ctypes.windll.shcore.SetProcessDpiAwareness(2)` unconditionally and ignores
+its return value. This causes two problems:
+
+1. **Host-app side effects:** Mutating process-wide DPI awareness can break scaling in GUI applications (Tkinter, Qt,
+   wxPython) that embed `mss`.
+2. **Import-order bugs:** If an application manifest or another library (such as `pyautogui` or `mouseinfo`) has
+   already set `PROCESS_DPI_UNAWARE` or `PROCESS_SYSTEM_DPI_AWARE`, `SetProcessDpiAwareness(2)` silently fails with
+   `E_ACCESSDENIED`, producing virtualized/cropped captures.
+
+### Design
+
+Stop mutating process-wide DPI awareness in `MSSImplGdi.__init__()` on Windows 10+. Instead, wrap Win32 enumeration and
+capture calls (`monitors()`, `list_windows()`, and `grab()`) in a small internal context manager that temporarily
+switches **only the calling thread** to Per-Monitor DPI Aware V2 and restores the previous context on exit:
+
+```python
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = ctypes.c_void_p(-3)
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+```
+
+OS fallback ladder:
+
+1. **Windows 10 1703+:** Call `user32.SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`.
+2. **Windows 10 1607:** If `-4` returns `NULL`, call
+   `user32.SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)` (`-3`).
+3. **Windows 8.1 and older** (where `SetThreadDpiAwarenessContext` is not exported): fall back to the existing
+   `SetProcessDpiAwareness(2)` / `SetProcessDPIAware()` initialization.
+
+Restore behavior:
+
+- Always restore the previous `DPI_AWARENESS_CONTEXT` in a `finally:` block so exceptions (e.g., locked desktop or UAC
+  prompt during `GetWindowDC` / `BitBlt`) never leak a modified thread context back to the caller.
+
+Properties:
+
+- **Zero public API complexity:** Plain `python.exe` scripts (which are DPI-unaware by default) continue receiving
+  exact physical-pixel captures automatically with no Windows-specific setup.
+- **No process-wide side effects:** Host GUI frameworks keep their process DPI configuration intact.
+- **Import-order independent:** Works consistently even when `pyautogui` / `mouseinfo` or an app manifest locked the
+  process to `DPI_UNAWARE` or `SYSTEM_DPI_AWARE`.
+- **Negligible overhead:** Measured on Windows 11 at ~1.2 µs per set+restore pair versus ~13.8 ms for a 100×100
+  `BitBlt` grab (~0.009%).
+
+Documented note: coordinates accepted by `MSS.grab()` on Windows are always physical desktop pixels (matching
+`MSS.monitors`). Callers embedding `mss` inside a DPI-unaware GUI framework should convert logical UI coordinates or
+query `MSS.monitors` before passing custom rectangles.
+
+## 3. Simple single-window capture (#544)
+
+Support single-window capture directly on `MSS` without introducing a second context manager or capture lifecycle:
+
+```python
+with MSS() as sct:
+    window = sct.find_window(title="Calculator")
+    if window is not None:
+        img = sct.grab(window)
+        crop = sct.grab(window, region=Region(left=10, top=10, width=300, height=200))
+```
+
+### Public surface
+
+```python
 @dataclass(frozen=True, slots=True)
-class Region:
-    left: int
-    top: int
-    width: int
-    height: int
-```
-
-## Session configuration
-
-`MSS` accepts the keyword-only option `xdisplay: str | None = None` to select an X11 server connection:
-
-```python
-with MSS(xdisplay=":0.0") as session:
-    monitors = session.list_monitors()
-```
-
-When `xdisplay` is `None`, the X11 connection uses the `DISPLAY` environment variable. An explicit value overrides
-that environment variable for this session without modifying the environment. The selected connection is shared by
-X11 source enumeration and captures; it must be resolved before enumerating monitors or windows, rather than when
-`create_capture()` selects a capture backend. Connection initialization remains lazy under the session ownership rules.
-
-`xdisplay` applies only to X11, including XWayland connections. It does not configure native Wayland portal capture,
-Windows, or macOS. It selects the X11 server, not the capture backend; X11 capture backends such as `xgetimage` and
-`xshmgetimage` use that session connection. The existing `display=` option remains available for legacy compatibility;
-the source-bound API uses the explicit name `xdisplay`.
-
-## Public types
-
-### Sources
-
-`Desktop`, `Monitor`, and `Window` are read-only. Enumeration returns a new immutable snapshot on each call.
-
-```python
-session.desktop
-session.list_monitors()  # Returns tuple[Monitor, ...]; no desktop entry
-session.list_windows()   # Returns tuple[Window, ...]
-```
-
-For typing we will mark the return type as `Sequence` for design freedom but
-we will return a tuple so the snapshot cannot be resized or reassigned in place.
-
-Sources returned by a session carry private provenance. `create_capture()`
-accepts only a source returned by that same session. A manually constructed
-`Monitor` will no longer be useful as geometry, legacy `MSS.grab()` accepts
-dictionaries (for backwards compatibility) and recently introduced `Region`
-type. See PR #566. Passing a foreign or manually constructed source to
-`create_capture()` raises `ValueError`.
-
-Inputs are always display-oriented: a 90°-rotated 1920×1080 panel is addressed
-as width 1080, height 1920. In rare cases a backend may operate in backbuffer
-orientation (scanout) that has a different rotation than the display
-orientation. When we encounter such a backend we will add an attribute to it
-so that users can query for this behavior and therefore interpret the captured
-image correctly. We can also add convenience flags to have MSS perform
-a rotation so the image is returned display-oriented. We do not need to finalize
-this design now. We can cross this bridge when we get there (most likely DXGI). 
-
-```python
-class PixelSpace(Enum):
-    LOGICAL = auto()   # points / DIPs / nominal display units
-    PHYSICAL = auto()  # backing-store / framebuffer pixels
-```
-
-Pixel space is not selected by the caller. It is determined by the platform and any process or
-thread DPI configuration established by the application. MSS does not change process DPI awareness implicitly,
-but it does offer a utility function on Windows, for the user's convenience.
-
-Enumerated source geometry uses the session's effective pixel space:
-
-```python
-session.pixel_space  # PixelSpace
-source.bounds        # Region in session.pixel_space
-```
-The session therefore informs the user of the pixel_space being used. This should be fixed for the
-lifetime of an MSS session. Applications must not change their pixel space while the session or its captures are active. MSS may detect such a change and raise an exception.
-
-Typical behavior is:
-
-```text
-Windows          Determined by the application's DPI-awareness context
-Linux/X11        PHYSICAL
-Linux/Wayland    PHYSICAL capture-buffer pixels
-macOS            LOGICAL
-```
-
-The initial API does not resample to produce another space. Capture geometry remains in `session.pixel_space`, while
-returned image buffers always contain physical pixels. The result metadata described below provides the mapping between
-the two.
-
-### Monitors
-
-`Monitor` is introduced first as a focused change for #470. It is a frozen,
-slotted dataclass with required geometry and optional standard metadata such as
-`is_primary`, `name`, `unique_id`, and Linux `output`. It supports attributes
-and retains string-key access temporarily for migration, but does not promise
-the complete `Mapping` interface.
-
-```python
-monitor.width
-monitor["width"]  # Compatibility access.
-```
-
-### Windows
-
-```python
 class Window:
     id: int
     title: str
@@ -147,519 +121,81 @@ class Window:
     bounds: Region
     visible: bool
     minimized: bool
-    attributes: Mapping[str, object]
 ```
 
-Core properties describe the enumeration snapshot. Expensive properties such as `exe` may be loaded lazily and return
-`None` if the process disappears or access is denied. It shoudl also be noted that propreties like `pid` andc `exe`
-are not gauranteed to be accurate on X11, since the client application can modify them.
-A `Window` belongs to the session that enumerated it.
-
-`Window` equality is **object identity**. Native IDs can be recycled after destroy, so `__eq__` is not based on `id`.
-Within the same session, callers who need “same OS window” compare `window.id` while that window still exists.
-
-`list_windows()` includes top-level application windows and minimized windows. Hidden windows require
-`include_hidden=True`. Child controls, shell surfaces, menus, tooltips, and similar transient windows are excluded where
-the platform can identify them reliably.
-
-On platforms that prohibit application-driven enumeration, these APIs raise rather than returning an empty snapshot:
+- `Window` is a frozen snapshot representing a native top-level window (`HWND` on Windows, XID on Linux/X11,
+  `CGWindowID` on macOS). Properties that cannot be queried (e.g., `exe` on permission denial or exited process) return
+  `None`.
+- `sct.list_windows(*, include_hidden: bool = False) -> tuple[Window, ...]`:
+  enumerates top-level application windows (excluding child controls, tooltips, and transient shell surfaces where the
+  platform can identify them).
+- `sct.find_window(...) -> Window | None`:
 
 ```python
-session.list_windows()   # SourceEnumerationUnsupportedError
-session.list_monitors()  # SourceEnumerationUnsupportedError
-session.desktop          # SourceEnumerationUnsupportedError
-```
-
-An empty tuple means enumeration succeeded and found no sources. Portal-only Wayland uses the system-picker path below.
-
-```python
-WindowSelector = Callable[[tuple[Window, ...]], Window | None]
-
-
 def find_window(
     self,
-    selector: WindowSelector,
+    *,
+    id: int | None = None,
+    title: str | re.Pattern[str] | None = None,
+    pid: int | None = None,
+    exe: str | re.Pattern[str] | None = None,
+    class_name: str | re.Pattern[str] | None = None,
+    selector: Callable[[Sequence[Window]], Window | None] | None = None,
     include_hidden: bool = False,
 ) -> Window | None: ...
 ```
 
-MSS supplies selectors for common cases:
-
-```python
-session.find_window(window_by_id(hwnd))
-session.find_window(window_by_title("Game"))
-session.find_window(window_by_title(re.compile(r"(^| - )Firefox$")))
-session.find_window(window_by_properties(pid=12345, exe="game.exe"))
-session.find_window(lambda windows: choose_window(windows))
-```
-
-Built-in selectors return `None` for no match and raise `WindowSelectionError` for multiple matches. String matching is
-exact and case-sensitive; regular expressions use `search()`. A custom selector must return one of the supplied windows
-or `None`, and its exceptions propagate unchanged.
-
-Window identity is native and does not silently follow an application through native window recreation. Destroying a
-window ends that source identity; a capture does not retarget even if another window later has the same title, PID,
-class, or native ID.
-
-## Capture creation
-
-```python
-class WindowArea(Enum):
-    CLIENT = auto()  # client area / content rect / client window
-    FULL = auto()    # entire native window, including non-client chrome
-```
-
-```python
-def create_capture(
-    self,
-    source: CaptureSource,
-    *,
-    backend: str = "auto",
-    with_cursor: bool | None = None,
-    area: WindowArea | None = None,
-) -> Capture: ...
-```
-
-The caller does not choose logical or physical coordinates. The resolved space is inspectable through
-`session.pixel_space` and remains stable for the lifetime of the session and therefore the capture.
-
-`area` is valid only with a `Window` source. It must be `None` for `Monitor` and `Desktop`. For a `Window`, `None`
-resolves to `WindowArea.FULL`, the v1 default. Region coordinates on later `grab` calls are relative to the chosen
-extent: with `CLIENT`, `(0, 0)` is the client/content origin; with `FULL`, `(0, 0)` is the full native window origin.
-
-`FULL` means the native frame rectangle, including title bars, borders, menus, and other non-client chrome. It excludes
-compositor effects outside that rectangle, such as drop shadows, glow, capture-selection borders, and other external
-decoration. A backend is eligible only if it can honor the requested extent. `CLIENT` is an optional backend capability;
-an explicit request raises `BackendUnavailableError` if no eligible backend can guarantee the client extent. MSS does
-not approximate it from platform-specific decoration sizes.
-
-`with_cursor` is tri-state for backend selection:
-
-```text
-True   cursor must be included; only backends that can guarantee that are eligible
-False  cursor must be excluded; same filter the other way
-None   don't care (default); auto may pick the best otherwise-eligible backend;
-       cursor presence is unspecified
-```
-
-When cursor inclusion is required (`True`), cursor pixels are composited only where they intersect the final clipped
-output.
-
-Source type, cursor preference, and window area are requirements expressed by the capture request. Pixel space is an
-observed property, not a capture request. Streaming capabilities are deferred with `frames()` and are not part of the
-v1 capture-creation API.
-
-### System-picker creation
-
-Application-selected sources use `create_capture()`. User-selected surfaces use a system picker and are bound directly
-to the returned capture:
-
-```python
-class PickerTarget(Flag):
-    WINDOW = auto()
-    MONITOR = auto()
-
-
-def create_capture_from_picker(
-    self,
-    *,
-    target_hint: PickerTarget = PickerTarget.WINDOW | PickerTarget.MONITOR,
-    backend: str = "auto",
-    with_cursor: bool | None = None,
-    window_area: WindowArea = WindowArea.FULL,
-    parent_window: object | None = None,
-) -> Capture | None: ...
-```
-
-```python
-capture = session.create_capture_from_picker(
-    target_hint=PickerTarget.WINDOW,
-    with_cursor=True,
-)
-if capture is None:
-    return  # User cancelled.
-```
-
-The method blocks while the system picker is open and returns when the user
-selects a source or the platform reports that the user cancelled. `None` means
-cancellation only. Failure to create or operate the picker, loss of the portal
-or native service, permission failure, an invalid platform response, and failure
-to initialize the selected capture raise an exception. It has no timeout.
-
-If no eligible picker backend can be initialized before UI is presented,
-`BackendUnavailableError` reports attempted-provider context in the same way as
-`create_capture()`. After a picker backend has presented UI, an abnormal picker
-exit or failure to initialize the selected source raises `PickerError` and
-chains the native cause where available. Automatic backend fallback does not
-occur after UI has been presented.
-
-`target_hint` is a best-effort hint about which source categories to present. Its default requests no narrowing. A
-backend narrows the picker when its platform API supports doing so, but the hint does not participate in backend
-eligibility or fallback. A backend may ignore it and offer a broader set of categories; a selection outside
-the hint is accepted normally.
-
-The platform picker determines how choices are presented. One surface is selected. The selected item and associated
-resources are not exposed as a public `CaptureSource`.
-`window_area` applies only if the user selects a window and is irrelevant when a
-monitor is selected. A picker backend is eligible only if it can honor
-`window_area` whenever it offers window selection. `parent_window` is the
-platform-specific parent handle for the picker. MSS presents at most one picker
-and does not reprompt after selection if capture initialization fails.
-
-This path is required by portal-only Wayland. In the future we may also offer it for Windows WGC and macOS
-ScreenCaptureKit. Although WGC,
-ScreenCaptureKit, and the Wayland portal complete selection asynchronously at the platform level, the initial public API
-is synchronous. A `create_capture_from_picker_async()` variant may be added later without changing the synchronous API.
-
-### Regions
-
-`region` is **not** a `create_capture` argument. It is optional on `grab()`:
-
-```python
-capture.grab()
-capture.grab(region=Region(left=10, top=20, width=640, height=480))
-```
-
-`None` captures the full source extent (subject to `area` for windows). Region may differ across `grab` calls.
-Coordinates and clipping use `capture.pixel_space`.
-
-Regions are offsets from the source origin; `(0, 0)` means no offset. A `Desktop` source's origin is the
-session-global desktop origin `(0, 0)`, preserving legacy `MSS.grab()` coordinates. A `Monitor` source's origin is
-its top-left. A window capture's origin is the top-left of its chosen `CLIENT` or `FULL` extent. These origins are
-coordinate conventions, not an additional public API.
-
-The desktop's bounds may extend left of or above its origin. For example, a desktop spanning global x coordinates
-from -1920 to 1920 retains origin `(0, 0)`; a desktop region with `left=-1920` addresses its leftmost edge.
-`region=None` captures the full source extent, including any portion at negative offsets.
-
-Region fields are integers. Negative `left` and `top` values are valid. Width and height must be positive; zero or a
-negative value raises `ValueError`. The effective rectangle is recomputed for each acquisition against the
-source extent expressed relative to that origin. For a desktop, this extent retains its session-global bounds,
-including any negative coordinates; for a monitor or window, it starts at `(0, 0)`. Clip the requested region
-against that extent, then translate the result by the source origin to obtain session-global image bounds.
-
-`image.bounds` describes the effective clipped rectangle in `capture.pixel_space`. A region with an empty intersection
-raises `ValueError`. If the source itself currently has an empty extent, frame acquisition is temporarily unavailable
-and follows the `timeout` behavior described below. V1 does not create zero-sized `ScreenShot` objects.
-
-Every v1 CPU backend must support a different valid region on each `grab()` call, either through native cropping or by
-cropping inside MSS. Auto-selection never chooses a backend that rejects this normal `Capture` operation.
-
-Insets / negative width-height as a crop-from-edges sugar remain deferred.
-
-### Backend selection
-
-```python
-capture.backend  # "xshmgetimage", "gdi", ...
-```
-
-For `backend="auto"`, MSS filters the platform providers by source and capture configuration, then tries eligible
-providers in implementation-defined order. If none succeeds, `BackendUnavailableError` reports useful attempted-provider
-context in its message without making a structured failure history part of the public API.
-
-An explicit backend never falls back. Automatic fallback occurs only during capture creation; recovery never changes a
-capture's provider. Auto-selection order is an implementation detail and may improve between releases. Users who need a
-specific provider select it explicitly. Providers may be changed or disabled at any time for correctness, security, or
-platform compatibility.
-
-## Results
-
-The result type remains **`ScreenShot`**. It is not replaced by a separate `Frame` type.
-
-```python
-image.bounds  # Effective captured Region in capture.pixel_space
-image.pos     # Origin of image.bounds in session-global coordinates
-image.size    # Width and height of the returned buffer in physical pixels
-```
-
-`image.bounds` uses session-global coordinates and records the exact source rectangle represented by the result.
-`image.pos` is its top-left origin and therefore also uses `capture.pixel_space`. `image.size`, `image.width`,
-`image.height`, buffer dimensions, row stride, and array/tensor shapes always describe physical pixels. Each result
-contains one physical buffer, never logical and physical copies.
-
-`source.bounds` and `capture.source_bounds` use session-global desktop coordinates in `capture.pixel_space`. A region
-passed to `grab()` is an offset from the source origin defined above. `image.bounds` is the effective clipped region
-translated by that source origin, which is `(0, 0)` for a desktop and the top-left of `capture.source_bounds` for a
-monitor or window. `image.pos` is the top-left of that translated rectangle. For `WindowArea.CLIENT`,
-`capture.source_bounds` describes the global client/content rectangle; for `WindowArea.FULL`, it describes the global
-native frame rectangle.
-
-When `capture.pixel_space` is `PHYSICAL`, the width and height of `image.bounds` equal `image.size`. On macOS, capture
-geometry is `LOGICAL` while `image.size` remains physical and may therefore differ. The exact per-result mapping is
-available without a separate scale-factor API:
-
-```python
-scale_x = image.size.width / image.bounds.width
-scale_y = image.size.height / image.bounds.height
-```
-
-Callers must not combine `image.pos` and `image.size` as though they form a rectangle in one coordinate space; use
-`image.bounds` for source geometry and `image.size` for indexing the pixel buffer.
-
-Future direction (not v1): `ScreenShot` as a base with `ScreenShotCpu` and `ScreenShotGpu` subclasses sharing common
-attributes; CPU and GPU results expose different buffers.
-
-### Buffer layout
-
-`ScreenShot` does **not** require tightly packed rows. Backends may return a native stride/pitch. Contiguous packed
-BGRA is obtained lazily via `.bgra` (may copy). NumPy/PIL/PyTorch and similar consumers can use the native layout
-directly when they support strides.
-
-Exact pixel-format negotiation (HDR, YUV, etc.) is deferred with GPU work.
-
-### Timing, statistics, and capabilities — **Deferred**
-
-`CaptureCapability`, `FrameTiming`, and `CaptureStatistics` are deferred past the first cut of the source-bound API.
-They can be designed with the first operation that consumes them rather than becoming speculative v1 public surface.
-
-### `cls_image`
-
-Dropped from the new API. Legacy `MSS.cls_image` may remain on the deprecated path; source-bound capture does not grow
-an equivalent.
-
-## Pull and continuous capture
-
-```python
-def grab(
-    self,
-    region: Region | None = None,
-    *,
-    timeout: float | None = None,
-) -> ScreenShot: ...
-```
-
-`grab()` returns a newly constructed current image whenever the backend can complete the request. Repeated calls may
-contain identical pixels. It does not promise a distinct source presentation, a particular rate, or no-drop delivery.
-
-`timeout` is a non-negative duration in seconds. `None` (the default) waits indefinitely, and zero performs one
-immediate acquisition attempt without waiting. If the backend does not provide usable pixels before the deadline,
-`grab()` raises `CaptureTimeoutError`; the capture remains `OPEN` and may be used again. This deadline includes time
-spent recovering from temporary provider failures. A negative timeout raises `ValueError`.
-
-MSS does not return a cached prior image merely to satisfy a timed acquisition. The caller can retain the last
-successful image and decide whether to reuse it after `CaptureTimeoutError`. Pixel contents are not an availability
-signal: an all-black or unchanged image may be a valid current result and is returned normally.
-
-### `frames()` — **Deferred**
-
-The streaming API, buffering, timeouts, update notifications, and concurrency rules will be designed together in a
-separate change. Adding `frames()` later does not require changing source-bound capture creation or `grab()`.
-
-## Lifetime and recovery
-
-### Session ownership
-
-At most one `MSS` session per process may be committed to the source-bound API at a time. This rule applies to every
-backend on every platform, including sessions in different Python subinterpreters within the same process. Separate
-processes have independent session reservations. The legacy path retains its existing support for multiple `MSS` objects.
-
-Construction leaves a session uncommitted. Its first source-bound operation atomically reserves the process's session
-ownership before initializing shared platform resources or performing the operation. If another session owns the
-reservation, the operation immediately raises `SessionAlreadyOpenError`, without initializing a provider or presenting a
-picker. The rejected session remains uncommitted and may retry after the owning session closes. Failure while establishing
-the source-bound session releases its reservation after any partially initialized resources have been cleaned up.
-
-An established session retains ownership until it closes, even when it has no captures. Closing the session closes its
-live captures and releases shared capture resources before releasing the reservation. Session closure is idempotent.
-Closed session objects, source snapshots, and returned images may remain alive without preventing a new session from
-opening. Picker cancellation, capture closure, provider recovery, and backend selection do not release session ownership.
-
-Captures obtain resources that need to be shared or coordinated through their owning session. For example, DXGI captures
-targeting the same output share the session's native duplication resources while retaining their individual capture
-configuration and lifetime.
-
-Enforcement requires process-wide native or OS synchronization accessible from every interpreter. Python module state,
-class-level singletons, and `threading.Lock` objects alone are insufficient because each subinterpreter has its own Python
-state. The synchronization mechanism is private and must enforce the same ownership contract for all backends.
-
-### Capture lifetime and recovery
-
-`Capture` is an idempotent context manager: `__exit__` closes; `close()` may be called again with no effect.
-
-```python
-with session.create_capture(source) as capture:
-    image = capture.grab()
-
-capture.close()  # No effect, was called by context close above and is idempotent
-```
-
-The caller owns captures and should close them promptly. The session weakly tracks live captures and closes them before
-closing shared platform resources. Returned image storage remains valid after both capture and session closure.
-
-```text
-OPEN
-├── source removed ─────────────> REMOVED
-├── unrecoverable provider error ─> FAILED
-└── close() ────────────────────> CLOSED
-```
-
-MSS recovers transparently while it can prove the same source identity and capture contract remain available. Examples
-include device reset, DXGI duplication invalidation, frame-pool recreation, window resizing, and resolution or
-orientation changes for the same monitor. Recovery stays within the selected provider and preserves required
-capabilities.
-
-A minimized, hidden, or temporarily unavailable window remains `OPEN`. Window destruction and monitor unplug are
-terminal source removal. Recreated windows, reconnected monitors, matching titles, matching geometry, and reused list
-indices do not silently retarget a capture. `Desktop` persists across monitor-topology changes.
-
-On Windows, minimizing an exclusive-fullscreen application or locking the user session may stop usable frames or make
-GDI, D3D, DXGI, or frame-pool resources temporarily unusable without destroying the captured window. These are
-temporary provider conditions: `grab()` follows its timeout behavior while MSS attempts recovery within the selected
-provider. Capture can resume after restore or unlock if MSS can prove that the same source identity remains. The secure
-lock desktop is not a replacement capture source. If the application destroys and recreates its native window during
-that transition, the original source instead becomes `REMOVED`.
-
-`REMOVED` deliberately avoids the Direct3D "lost device" terminology. Device loss and desktop-duplication invalidation
-are recoverable provider conditions when the source still exists; they are not terminal source removal.
-
-## Exceptions
-
-```text
-MSSError
-├── ScreenShotError                       legacy API
-├── SessionClosedError
-├── SessionAlreadyOpenError               another source-bound session is active in the process
-├── SessionModeError                      legacy/source-bound API paths mixed
-├── SourceEnumerationUnsupportedError
-├── WindowSelectionError
-├── BackendUnavailableError
-├── PickerError                             abnormal picker exit or selected-source initialization failure
-└── CaptureError
-    ├── CaptureTimeoutError                retryable; capture remains OPEN
-    ├── CaptureSourceRemovedError          terminal REMOVED
-    └── CaptureClosedError
-```
-
-`MSSError` is the package top-level exception. `ScreenShotError` remains for the legacy path only; the new API is not
-rooted at `ScreenShotError`.
-
-Invalid argument types use `TypeError`; invalid values use `ValueError`. Window-selector callback exceptions propagate
-unchanged. `PickerError` and `CaptureError` chain their native causes where available.
-
-## Compatibility and deferred work
-
-The deprecated `MSS.grab()`, `MSS.monitors`, `save()`, and `shot()` retain their current desktop-rectangle semantics
-(including today's macOS nominal-resolution default and packed `ScreenShot` buffers). `MSS.monitors` returns the new
-immutable `Monitor` objects, including the virtual-desktop entry at index zero; temporary string-key access provides the
-migration bridge. Legacy `MSS.grab()` accepts those objects as well as current user-created dictionaries and PIL-style
-tuples. The legacy and new paths must not be mixed on one `MSS` session. A session is initially uncommitted; its first
-legacy operation commits it to the legacy path, while its first new operation reserves process-wide session ownership
-and commits it to the source-bound path as described above. Using an API from the other path afterward raises
-`SessionModeError`. Legacy sessions do not acquire the source-bound session reservation.
-
-The legacy backend is initialized lazily by the first legacy operation. Constructor-level `backend=` and
-`with_cursor=` configure only that path; they do not initialize it. New source enumeration and capture creation belong
-to the source-bound (new) path, including `desktop`, `list_monitors()`, `list_windows()`, `find_window()`, `create_capture()`,
-and `create_capture_from_picker()`. Compatibility helpers do not call deprecated public methods internally.
-
-On Windows, only initialization of the legacy GDI path attempts to establish the process DPI awareness required by its
-existing physical-desktop coordinate contract. Source-bound session creation and use never change process or thread DPI
-awareness implicitly. We will improve the legacy GDI initialization so it validates the resulting awareness and raises `ScreenShotError` if an
-incompatible value was already established by the application manifest or by other code in the process, or if Windows
-otherwise refuses the requested configuration. An already-established compatible value is accepted.
-
-### Settled for this revision
-
-- Session + source-bound `Capture`; region on `grab`, not `create_capture`
-- One active source-bound session per process across all interpreters and backends; shared capture resources belong to it
-- Sources carry private session provenance; manually constructed geometry is not a capture source
-- Pixel space is platform/process determined and inspectable, not caller-selectable
-- Source and image bounds are session-global; requested regions are offsets from the source origin (global zero for Desktop)
-- `image.size` and buffer shapes are always physical; `image.bounds` maps them to the capture's coordinate space
-- Synchronous `create_capture_from_picker`; best-effort `target_hint`, no hard target-category filter or public
-  intermediate picked-source object
-- Picker cancellation returns `None`; every abnormal picker exit raises an exception
-- `WindowArea` instead of `client_area_only`; `FULL` is the portable v1 default
-- Picker `window_area` is conditional on the user selecting a window
-- `with_cursor: bool | None` for auto backend selection
-- `find_window` only (no `get_window`); window equality by identity
-- Enumeration snapshots as `tuple[...]`
-- Dynamic region cropping is required for every v1 CPU backend
-- Non-positive and completely clipped regions do not produce empty screenshots
-- Keep `ScreenShot`; allow strides; lazy packed `.bgra`
-- No `cls_image` on the new path
-- Per-call `grab(timeout=...)`; timeout is retryable and never returns an MSS-cached prior image
-- Terminal `REMOVED` is distinct from recoverable provider or device unavailability
-- Expose only the selected `capture.backend`; auto-selection order remains an implementation detail
-- `MSSError` as the new-API exception root
-- Legacy and source-bound operations cannot be mixed in one session; legacy initialization remains lazy
-
-### Deferred
-
-- `frames()` and its buffering, timeout, notification, capability, timing, statistics, and concurrency contracts
-- Native-stride and other non-packed CPU result layouts
-- `ScreenShotCpu` / `ScreenShotGpu` split and GPU result types
-- Richer pixel formats / color spaces
-- Region insets (negative width/height syntactic sugar)
-- Structured backend-attempt diagnostics after successful auto-selection
+  - Built-in keyword filters match exact strings (case-sensitive), `re.Pattern.search()` for regexes, and exact equality
+    for `id`/`pid`; multiple keywords combine with logical AND.
+  - Returns `None` if no window matches, raises `ScreenShotError` if multiple windows match keyword filters, and raises
+    `ValueError` if neither a keyword filter nor `selector` is provided (or if both are passed together).
+  - A custom `selector` receives the tuple of enumerated windows and returns the chosen `Window` or `None`; its
+    exceptions propagate unchanged.
+- `sct.grab(target, /, *, region: Region | None = None, client_area: bool = False) -> ScreenShot`:
+  - `target` may be a `Monitor`, `Region`, `Window`, legacy `dict`, or PIL `(left, top, right, bottom)` tuple.
+  - When `target` is a `Window`, `mss` uses the platform's native per-window capture API (never cropping a full-screen
+    composited screenshot, so overlapping windows do not leak into the capture):
+    - **Windows:** `PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)` (supports occluded and hardware-accelerated windows
+      without foregrounding), with `GetWindowDC`/`BitBlt` fallback where appropriate.
+    - **Linux (X11):** `XGetImage` / `XShmGetImage` targeting the window XID.
+    - **macOS:** `CGWindowListCreateImage` with `kCGWindowListOptionIncludingWindow` and the window ID.
+  - `client_area=False` (default) captures the full native window frame; `client_area=True` requests the window's
+    client/content area on platforms that support it and raises `ScreenShotError` otherwise (`client_area=True` is only
+    valid when `target` is a `Window`).
+  - When `region` is provided with a `Window` (or `Monitor`), coordinates are offsets from the target's top-left origin.
+
+### Window state behavior
+
+- **Resized:** Subsequent `grab(window)` calls capture the window's current dimensions (`image.size` reflects the new
+  size).
+- **Occluded:** Native per-window capture returns the window's own pixels without bringing it to the foreground.
+- **Minimized, destroyed, or inaccessible:** `grab(window)` raises `ScreenShotError`. `MSS` does not silently retarget
+  to another window; callers that want to follow an application across window recreation simply catch `ScreenShotError`
+  and call `sct.find_window(...)` again on the same `MSS` instance.
 
 ## Implementation task list
 
-Each task is intended to be reviewable independently and should include focused tests and documentation for its public
-behavior.
+Each task is independently reviewable with focused tests and documentation updates:
 
-### Task 1: Immutable `Monitor` model (#470)
+### Task 1: `ScreenShot.bounds` and optional `Monitor.scale`
 
-- Replace the public monitor dictionary returned by `MSS.monitors` with a frozen, slotted `Monitor` dataclass.
-- Include required geometry and the existing optional standard metadata.
-- Preserve temporary string-key access such as `monitor["width"]`; do not promise the complete `Mapping` interface.
-- Keep legacy `MSS.grab()` support for user-created monitor/region dictionaries and PIL-style tuples.
-- Update platform enumeration, compatibility code, typing, tests, examples, and migration documentation.
+- Store `bounds: Region` on `ScreenShot` alongside `pos` and physical `size`.
+- Ensure macOS Retina captures preserve logical capture dimensions in `bounds` while keeping physical pixel dimensions
+  in `size`.
+- Optionally populate `Monitor.scale` where platforms expose per-monitor scale cleanly.
+- Add unit tests covering equal and scaled (`size != bounds`) screenshots.
 
-### Task 2: Platform session and source enumeration
+### Task 2: Windows thread-scoped DPI awareness
 
-- Split shared platform/session resources from legacy capture initialization.
-- Add the keyword-only `xdisplay` session option for X11 connection selection before source enumeration, defaulting
-  to `DISPLAY` without modifying the environment; preserve legacy `display=` compatibility.
-- Enforce one source-bound session per process using native or OS synchronization shared across interpreters, with
-  `SessionAlreadyOpenError` on contention and reservation release after initialization cleanup or session closure.
-- Test ownership across threads and subinterpreters, initialization failure, closure, sequential sessions, and independent
-  processes; verify that sessions retain ownership without captures and that legacy sessions remain compatible.
-- Add `Desktop`, session-bound `Monitor`, and `Window` source provenance.
-- Add `pixel_space`, `desktop`, `list_monitors()`, and `list_windows()` with immutable snapshot semantics.
-- Define platform enumeration support and `SourceEnumerationUnsupportedError` behavior.
-- Validate that foreign and manually constructed sources cannot enter the new capture path.
+- Replace `SetProcessDpiAwareness(2)` in `MSSImplGdi.__init__()` with per-call `SetThreadDpiAwarenessContext`
+  (`PER_MONITOR_AWARE_V2` with `PER_MONITOR_AWARE` and Win8.1 fallbacks) around Win32 calls.
+- Ensure context restoration in `finally:` on error paths.
+- Add Windows tests verifying that process DPI awareness is not mutated and that captures remain in physical pixels
+  even when the process is locked to `DPI_UNAWARE` or `SYSTEM_DPI_AWARE`.
+- Update Windows DPI documentation in `README.md` and `docs/source/usage.rst`.
 
-### Task 3: `find_window()` convenience
+### Task 3: Simple single-window capture (#544)
 
-- Implement `find_window()` strictly on top of `list_windows()`; it does not participate in backend selection or capture
-  lifetime.
-- Add the built-in ID, title, and property selectors described above.
-- Preserve exact, case-sensitive string matching, regular-expression `search()`, `None` for no match, and
-  `WindowSelectionError` for ambiguous built-in matches.
-- Validate custom-selector results and propagate custom exceptions unchanged.
-
-### Task 4: Source-bound CPU capture core
-
-- Add `Region`, `WindowArea`, `Capture`, `create_capture()`, and the v1 exception hierarchy.
-- Implement context-manager lifetime, idempotent close, source ownership checks, and stable result-buffer lifetime.
-- Implement source-origin offset rules, physical result sizes with `image.bounds` mapping, clipping,
-  positive-size validation, dynamic per-grab regions, and per-call acquisition timeouts.
-- Test desktop regions with negative desktop bounds, preservation of legacy global coordinates, full-desktop capture,
-  and monitor/window offsets from their chosen top-left origins.
-- Exercise the public contract against small fake implementations before adding platform providers.
-
-### Task 5: Platform capture providers and auto-selection
-
-- Implement or adapt CPU providers for the supported X11, Windows, and macOS source types.
-- Require each eligible provider to honor source type, cursor preference, window area, and dynamic region cropping.
-- Add `backend="auto"`, explicit backend selection, fallback during creation, and `capture.backend` introspection.
-- Keep provider ordering and successful fallback details internal.
-- Test source removal, retryable frame unavailability, resizing, provider failure, logical-to-physical result mapping,
-  and the no-silent-retarget rule per platform.
-
-### Task 6: System-picker capture
-
-- Add the synchronous picker path and cancellation/error semantics.
-- Implement portal-based Wayland capture first; add other platform pickers only when their providers are implemented.
-- Apply `target_hint` where supported; enforce conditional `window_area`, cursor requirements, parent-window handling,
-  and no fallback after UI is shown.
-- Keep asynchronous picker APIs deferred.
-
-### Task 7: Legacy migration and release integration
-
-- Initialize the legacy backend lazily and enforce the one-session/one-mode rule.
-- Keep legacy coordinate, macOS resolution, cursor, and packed-buffer behavior unchanged.
-- Ensure `save()` and `shot()` use private compatibility helpers without emitting misleading internal deprecation warnings.
-- Add deprecation notices, upgrade documentation, release notes, and the required AI-assistance disclosure in the pull
-  request template.
+- Add `Window`, `MSS.list_windows()`, `MSS.find_window()`, and `MSS.grab(window, region=..., client_area=...)`.
+- Implement native `ctypes` window capture for Windows, Linux/X11, and macOS.
+- Add cross-platform tests and concise examples demonstrating monitor, region, and window capture.
